@@ -64,6 +64,10 @@ typedef struct {
 	ks_json_t *tts_params;
 	switch_mutex_t *mutex;
 	switch_buffer_t *audio_buffer;
+	uint8_t *frame;
+	switch_size_t frame_bytes;
+	switch_size_t remaining;
+	switch_bool_t eof;
 } speechkit_tts_t;
 
 typedef struct {
@@ -78,7 +82,13 @@ typedef struct {
 static switch_status_t speechkit_speech_open(switch_speech_handle_t *sh, const char *voice_name, int rate, int channels, switch_speech_flag_t *flags)
 {
 	speechkit_tts_t *speechkit;
-	ks_json_t *req = ks_json_create_object();
+	ks_json_t *req;
+
+	if (!sh->samplerate || !sh->samples) {
+		return SWITCH_STATUS_GENERR;
+	}
+
+	req = ks_json_create_object();
 	ks_json_add_string_to_object(req, "url", globals.tts_server_url);
 
 	if (!(speechkit = (speechkit_tts_t *) switch_core_alloc(sh->memory_pool, sizeof(*speechkit)))) {
@@ -92,6 +102,9 @@ static switch_status_t speechkit_speech_open(switch_speech_handle_t *sh, const c
 	}
 
 	sh->native_rate = 16000;
+	/* One channel packet in mono PCM16 at the synthesis rate, before resampling. */
+	speechkit->frame_bytes = ((uint64_t)sh->samples * sh->native_rate / sh->samplerate) * sizeof(int16_t);
+	speechkit->frame = switch_core_alloc(sh->memory_pool, speechkit->frame_bytes);
 
 	if (!voice_name) {voice_name = "Jane";};
 
@@ -132,6 +145,9 @@ static switch_status_t speechkit_speech_feed_tts(switch_speech_handle_t *sh, cha
 	speechkit_tts_t *speechkit = (speechkit_tts_t *) sh->private_info;
 
 	ks_json_t *tts_data = ks_json_create_object();
+	switch_buffer_zero(speechkit->audio_buffer);
+	speechkit->remaining = 0;
+	speechkit->eof = SWITCH_FALSE;
 	ks_json_add_string_to_object(tts_data, "text", text);
 
 	if (speechkit->tts_params) {
@@ -147,39 +163,60 @@ static switch_status_t speechkit_speech_feed_tts(switch_speech_handle_t *sh, cha
 }
 
 static switch_status_t speechkit_speech_read_tts(switch_speech_handle_t *sh, void *data, switch_size_t *datalen, switch_speech_flag_t *flags)
-{	
-	int poll_result;
-	kws_opcode_t oc;
-	uint8_t *rdata;
-	int rlen;
-	size_t bytes_read;
+{
 	speechkit_tts_t *speechkit = (speechkit_tts_t *) sh->private_info;
-	
-	poll_result = kws_wait_sock(speechkit->ws, 0, KS_POLL_READ | KS_POLL_ERROR);
-	if (poll_result != KS_POLL_READ) {
-		return SWITCH_STATUS_SUCCESS;
-	}
-	rlen = kws_read_frame(speechkit->ws, &oc, &rdata);
-	if (rlen < 0) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "kws_read_frame rlen %d < 0  and oc = %d\n", rlen, oc);
-		return SWITCH_STATUS_BREAK;
-	} else if (rlen == 0) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "kws_read_frame rlen == 0 and oc = %d\n", oc);
-	}
-	if (oc == WSOC_PING) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Received ping\n");
-		kws_write_frame(speechkit->ws, WSOC_PONG, rdata, rlen);
-		return SWITCH_STATUS_SUCCESS;
+	switch_buffer_t *buffer = speechkit->audio_buffer;
+	switch_size_t size = speechkit->frame_bytes;
+
+	if (!speechkit->remaining) {
+		while (!speechkit->eof && switch_buffer_inuse(buffer) < size) {
+			kws_opcode_t oc;
+			uint8_t *rdata;
+			int rlen;
+			int poll_result = kws_wait_sock(speechkit->ws, 0, KS_POLL_READ | KS_POLL_ERROR);
+
+			if (poll_result < 0 || (!(poll_result & KS_POLL_READ) && (poll_result & KS_POLL_ERROR))) {
+				speechkit->eof = SWITCH_TRUE;
+				break;
+			}
+			if (!(poll_result & KS_POLL_READ)) {
+				/* Keep the media clock running without consuming a partial packet. */
+				break;
+			}
+
+			rlen = kws_read_frame(speechkit->ws, &oc, &rdata);
+			if (rlen < 0 || oc == WSOC_CLOSE) {
+				speechkit->eof = SWITCH_TRUE;
+				break;
+			}
+			if (oc == WSOC_PING) {
+				kws_write_frame(speechkit->ws, WSOC_PONG, rdata, rlen);
+			} else if (oc == WSOC_BINARY && rlen && !switch_buffer_write(buffer, rdata, rlen)) {
+				return SWITCH_STATUS_MEMERR;
+			}
+		}
+
+		if (speechkit->eof && !switch_buffer_inuse(buffer)) {
+			return SWITCH_STATUS_BREAK;
+		}
+
+		/* Pad the final packet once. A short WRITE would stall record_session. */
+		if (switch_buffer_inuse(buffer) >= size || speechkit->eof) {
+			switch_size_t n = switch_buffer_read(buffer, speechkit->frame, size);
+			memset(speechkit->frame + n, 0, size - n);
+		} else {
+			memset(speechkit->frame, 0, size);
+		}
+		speechkit->remaining = size;
 	}
 
-	switch_buffer_write(speechkit->audio_buffer, rdata, rlen);
-
-	if ((bytes_read = switch_buffer_read(speechkit->audio_buffer, data, *datalen))) {
-		*datalen = bytes_read;
-		return SWITCH_STATUS_SUCCESS;
+	/* FreeSWITCH may need several reads for one native packet (16 -> 8 kHz). */
+	if (*datalen > speechkit->remaining) {
+		*datalen = speechkit->remaining;
 	}
-
-	return SWITCH_STATUS_FALSE;
+	memcpy(data, speechkit->frame + size - speechkit->remaining, *datalen);
+	speechkit->remaining -= *datalen;
+	return SWITCH_STATUS_SUCCESS;
 }
 
 static void speechkit_speech_flush_tts(switch_speech_handle_t *sh)
